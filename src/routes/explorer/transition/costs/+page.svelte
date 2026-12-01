@@ -14,7 +14,7 @@
 	import ErrorMessage from '$components/ErrorMessage.svelte';
 
 	import { fetchTotal } from '$lib/temple';
-	import { useURLParams } from '$lib/queryParams.svelte';
+	import { QUERY_PARAM_KEYS, useURLParams } from '$lib/queryParams.svelte';
 	import Entries from '$lib/entries';
 	import { debounce } from '$lib/debounce';
 	import {
@@ -25,6 +25,12 @@
 	import { getTheme } from '$lib/theme.svelte';
 	import { typedEntries } from '$lib/utils';
 	import type { ActivatedSolution } from '$lib/types';
+	import {
+		SECTORAL_GROUP_OPTIONS,
+		SECTORAL_SCOPE_OPTIONS,
+		SectoralLoader,
+		getDefaultSectoralSelection
+	} from '$lib/sectoral.svelte';
 
 	import PiePlot from './PiePlot.svelte';
 	import {
@@ -33,7 +39,8 @@
 		LABELS,
 		VARIABLES,
 		getCostComponentsMap,
-		generateDatasetsAndPatterns
+		generateDatasetsAndPatterns,
+		generateSectoralDatasetsAndPatterns
 	} from './processData';
 
 	useURLParams();
@@ -43,6 +50,7 @@
 
 	let data: Data[] = $state([]);
 	let units: Record<string, string> = $state({});
+	const sectoral = new SectoralLoader('costs');
 
 	let selection: Selection = $state({
 		solutions: [null],
@@ -68,7 +76,8 @@
 		demandCarriers: [],
 		aggregation: 'Location',
 		locations: [],
-		years: []
+		years: [],
+		sectoral: getDefaultSectoralSelection()
 	});
 
 	let activeYear: string | null = $state(null);
@@ -90,11 +99,13 @@
 		return [
 			solutionNames[solutionNames.length - 1],
 			selection.solutions[0].scenario_name,
-			'costs'
+			selection.sectoral.enabled ? 'sectoral_costs' : 'costs'
 		].join('_');
 	});
 	let unit: string = $derived.by(() => {
-		if (conversionTechnologies.length > 0) {
+		if (selection.sectoral.enabled && sectoral.unit) {
+			return sectoral.unit;
+		} else if (conversionTechnologies.length > 0) {
 			return units[conversionTechnologies[0]] || '';
 		} else if (transportTechnologies.length > 0) {
 			return units[transportTechnologies[0]] || '';
@@ -288,6 +299,9 @@
 		selection.locations = locations;
 	});
 
+	let sectors: string[] = $derived(sectoral.getIndexValues('sector'));
+	let sectoralLocations: string[] = $derived(sectoral.getIndexValues('location'));
+
 	//#endregion
 
 	function onClickBar(year: string, datasetIndex: number) {
@@ -366,8 +380,17 @@
 		debounceUpdateAllSelectedTechnologies();
 	});
 
+	// Sectoral costs are only fetched when requested, since their computation is expensive
+	$effect(() => {
+		if (selection.sectoral.enabled && !hasSomeUnsetSolutions && !solutionLoading) {
+			sectoral.load(selection.solutions as ActivatedSolution[]);
+		}
+	});
+
 	let [datasets, patterns]: [ChartDataset[], ColorBoxItem[]] = $derived(
-		generateDatasetsAndPatterns(data, selection, allSelectedTechnologies, years)
+		selection.sectoral.enabled
+			? generateSectoralDatasetsAndPatterns(sectoral.data, selection, years)
+			: generateDatasetsAndPatterns(data, selection, allSelectedTechnologies, years)
 	);
 
 	//#endregion
@@ -391,29 +414,41 @@
 		</FilterSection>
 		{#if !solutionLoading && !hasSomeUnsetSolutions}
 			<FilterSection title="Cost Selection">
+				<ToggleButton
+					bind:value={selection.sectoral.enabled}
+					label="Sectoral Allocation"
+					urlParam={QUERY_PARAM_KEYS.sectoral}
+				>
+					{#snippet helpText()}
+						Allocate the annual costs to the final demand of the sectors, including the costs
+						upstream in their supply chain. Carbon emission costs are not allocated.
+					{/snippet}
+				</ToggleButton>
 				{#each typedEntries(VARIABLES) as [id, variable] (id)}
-					<div class="grid grid-cols-2">
-						<div>
-							<ToggleButton
-								bind:value={selection.showVariable[id]}
-								label={variable.title}
-								urlParam={id}
-							>
-								{#snippet helpText()}
-									{variable.helpText}
-								{/snippet}
-							</ToggleButton>
-						</div>
-						{#if selection.showVariable[id] && variable.showSubdivision}
+					{#if !selection.sectoral.enabled || variable.sectoralType}
+						<div class="grid grid-cols-2">
 							<div>
 								<ToggleButton
-									bind:value={selection.withSubdivision[id]!}
-									label="with Subdivision"
-									urlParam={id + '_sub'}
-								/>
+									bind:value={selection.showVariable[id]}
+									label={variable.title}
+									urlParam={id}
+								>
+									{#snippet helpText()}
+										{variable.helpText}
+									{/snippet}
+								</ToggleButton>
 							</div>
-						{/if}
-					</div>
+							{#if selection.showVariable[id] && variable.showSubdivision && !selection.sectoral.enabled}
+								<div>
+									<ToggleButton
+										bind:value={selection.withSubdivision[id]!}
+										label="with Subdivision"
+										urlParam={id + '_sub'}
+									/>
+								</div>
+							{/if}
+						</div>
+					{/if}
 				{/each}
 			</FilterSection>
 			<FilterSection title="Technology Selection">
@@ -469,20 +504,63 @@
 				{/if}
 			</FilterSection>
 			<FilterSection title="Data Selection">
-				<Radio
-					options={aggregationOptions}
-					bind:value={selection.aggregation}
-					label="Aggregation"
-					disabled={fetching || solutionLoading}
-				></Radio>
-				{#if selection.aggregation == aggregationOptions[1]}
-					<MultiSelect
-						bind:value={selection.locations}
-						options={locations}
-						label="Locations"
-						placeholder="Select locations"
+				{#if selection.sectoral.enabled}
+					<Radio
+						options={SECTORAL_SCOPE_OPTIONS}
+						bind:value={selection.sectoral.scope}
+						label="Scope"
 						disabled={fetching || solutionLoading}
-					></MultiSelect>
+						urlParam={QUERY_PARAM_KEYS.sectoralScope}
+						unsetIfInvalid
+					>
+						{#snippet helpText()}
+							Direct: costs of the production of the sector itself. Upstream: costs embodied in the
+							carriers consumed by the sector.
+						{/snippet}
+					</Radio>
+					<Radio
+						options={SECTORAL_GROUP_OPTIONS}
+						bind:value={selection.sectoral.group}
+						label="Subdivision"
+						disabled={fetching || solutionLoading}
+						urlParam={QUERY_PARAM_KEYS.sectoralGroup}
+						unsetIfInvalid
+					></Radio>
+					{#if sectors.length > 0}
+						<MultiSelect
+							bind:value={selection.sectoral.sectors}
+							options={sectors}
+							label="Sectors"
+							placeholder="Select sectors"
+							disabled={fetching || solutionLoading}
+							urlParam="sectors"
+						></MultiSelect>
+					{/if}
+					{#if sectoralLocations.length > 0}
+						<MultiSelect
+							bind:value={selection.sectoral.locations}
+							options={sectoralLocations}
+							label="Locations"
+							placeholder="Select locations"
+							disabled={fetching || solutionLoading}
+						></MultiSelect>
+					{/if}
+				{:else}
+					<Radio
+						options={aggregationOptions}
+						bind:value={selection.aggregation}
+						label="Aggregation"
+						disabled={fetching || solutionLoading}
+					></Radio>
+					{#if selection.aggregation == aggregationOptions[1]}
+						<MultiSelect
+							bind:value={selection.locations}
+							options={locations}
+							label="Locations"
+							placeholder="Select locations"
+							disabled={fetching || solutionLoading}
+						></MultiSelect>
+					{/if}
 				{/if}
 				<MultiSelect
 					bind:value={selection.years}
@@ -501,10 +579,12 @@
 	{/snippet}
 
 	{#snippet mainContent()}
-		{#if solutionLoading || fetching}
+		{#if solutionLoading || fetching || (selection.sectoral.enabled && sectoral.loading)}
 			<Spinner></Spinner>
 		{:else if hasSomeUnsetSolutions || selection.years.length == 0}
 			<!-- Main content is hidden -->
+		{:else if selection.sectoral.enabled && sectoral.error}
+			<ErrorMessage message={sectoral.error}></ErrorMessage>
 		{:else if datasets.length == 0}
 			<ErrorMessage message="No data available for the selected filters"></ErrorMessage>
 		{:else}

@@ -24,11 +24,18 @@
 		onClickLegendForSolutionComparison,
 		resetLegendStateForSolutionComparison
 	} from '$lib/compareSolutions.svelte';
+	import {
+		SECTORAL_GROUP_OPTIONS,
+		SECTORAL_SCOPE_OPTIONS,
+		SectoralLoader,
+		getDefaultSectoralSelection
+	} from '$lib/sectoral.svelte';
 
 	import {
 		components,
 		generateBarDatasetsAndPatterns,
 		generateLineDatasets,
+		generateSectoralBarDatasetsAndPatterns,
 		type Data,
 		type EmissionComponent,
 		type Selection
@@ -37,6 +44,7 @@
 	useURLParams();
 
 	let data: Data[] = $state([]);
+	const sectoral = new SectoralLoader('emissions');
 	let subdivisionUnits: { [carrier: string]: string } = $state({});
 	let cumulationUnits: { [carrier: string]: string } = $state({});
 
@@ -59,13 +67,16 @@
 		technologies: [],
 		carriers: [],
 		locations: [],
-		years: []
+		years: [],
+		sectoral: { ...getDefaultSectoralSelection(), technologies: [], carriers: [] }
 	});
 
 	let chart = $state<Chart>();
 
 	let hasSomeUnsetSolutions: boolean = $derived(selection.solutions.some((s) => s === null));
-	let isNormalized: boolean = $derived(selection.normalization && selection.subdivision);
+	let isNormalized: boolean = $derived(
+		selection.normalization && (selection.subdivision || selection.sectoral.enabled)
+	);
 
 	//#region Plot options
 
@@ -77,12 +88,14 @@
 		return [
 			solutionNames[solutionNames.length - 1],
 			selection.solutions[0].scenario_name,
-			divisionVariable
+			selection.sectoral.enabled ? 'sectoral_emissions' : divisionVariable
 		].join('_');
 	});
 
 	let unit: string = $derived.by(() => {
-		if (selection.subdivision) {
+		if (selection.sectoral.enabled) {
+			return sectoral.unit;
+		} else if (selection.subdivision) {
 			return Object.values(subdivisionUnits)[0] || '';
 		} else {
 			return Object.values(cumulationUnits)[0] || '';
@@ -185,6 +198,44 @@
 		return Array.from(setLocations).sort();
 	});
 
+	let sectors: string[] = $derived(sectoral.getIndexValues('sector'));
+	let sectoralLocations: string[] = $derived(sectoral.getIndexValues('location'));
+
+	// Sources of sectoral emissions are either technologies (e.g. process emissions) or carriers (e.g. fuel emissions)
+	let sectoralSources: string[] = $derived(sectoral.getIndexValues('source'));
+	let allTechnologies: Set<string> = $derived(
+		new Set(
+			selection.solutions.flatMap((solution) => solution?.detail.system.set_technologies || [])
+		)
+	);
+	let sectoralTechnologies: string[] = $derived(
+		sectoralSources.filter((source) => allTechnologies.has(source))
+	);
+	let sectoralCarriers: string[] = $derived(
+		sectoralSources.filter((source) => !allTechnologies.has(source))
+	);
+
+	// Whether the bars show the total emissions, which can be compared to the emission limit
+	let showsTotal: boolean = $derived.by(() => {
+		if (selection.sectoral.enabled) {
+			const s = selection.sectoral;
+			return (
+				s.scope === 'total' &&
+				s.sectors.length === sectors.length &&
+				s.locations.length === sectoralLocations.length &&
+				s.technologies.length === sectoralTechnologies.length &&
+				s.carriers.length === sectoralCarriers.length
+			);
+		} else if (selection.aggregation === 'location') {
+			return selection.locations.length === locations.length;
+		} else {
+			return (
+				selection.carriers.length === carriers.length &&
+				selection.technologies.length === technologies.length
+			);
+		}
+	});
+
 	//#endregion
 
 	//#region Fetch and process data
@@ -241,32 +292,40 @@
 		fetching = false;
 	}
 
+	// Sectoral emissions are only fetched when requested, since their computation is expensive
+	$effect(() => {
+		if (selection.sectoral.enabled && !hasSomeUnsetSolutions && !solutionLoading) {
+			sectoral.load(selection.solutions as ActivatedSolution[]);
+		}
+	});
+
 	let [datasets, patterns]: [ChartDataset<'bar' | 'line'>[], ColorBoxItem[]] = $derived.by(() => {
 		resetColorState();
 		resetPatternState();
-		const [barDatasets, patterns] = generateBarDatasetsAndPatterns(
-			data,
-			selection,
-			isNormalized,
-			divisionVariable,
-			years,
-			technologies,
-			carriers,
-			locations
-		);
-		const lineDatasets = generateLineDatasets(
-			data,
-			selection,
-			isNormalized,
-			technologies,
-			carriers,
-			locations
-		);
+		const [barDatasets, patterns] = selection.sectoral.enabled
+			? generateSectoralBarDatasetsAndPatterns(sectoral.data, selection, isNormalized, years)
+			: generateBarDatasetsAndPatterns(
+					data,
+					selection,
+					isNormalized,
+					divisionVariable,
+					years,
+					technologies,
+					carriers,
+					locations
+				);
+		const lineDatasets = generateLineDatasets(data, selection, isNormalized, showsTotal);
 		const datasets = (barDatasets as ChartDataset<'bar' | 'line'>[]).concat(
 			lineDatasets as ChartDataset<'bar' | 'line'>[]
 		);
 		return [datasets, patterns];
 	});
+
+	let hideMainContent: boolean = $derived(
+		hasSomeUnsetSolutions ||
+			selection.years.length == 0 ||
+			(!selection.sectoral.enabled && selection.locations.length == 0)
+	);
 
 	//#endregion
 </script>
@@ -275,9 +334,7 @@
 	parentTitle="The Transition Pathway"
 	pageTitle="Emissions"
 	subtitle="Annual or cumulative emissions"
-	sidebarOnly={hasSomeUnsetSolutions ||
-		selection.locations.length == 0 ||
-		selection.years.length == 0}
+	sidebarOnly={hideMainContent}
 >
 	{#snippet filters()}
 		<FilterSection title="Solution Selection">
@@ -292,25 +349,103 @@
 		{#if !solutionLoading && !hasSomeUnsetSolutions}
 			<FilterSection title="Variable Selection">
 				<ToggleButton
-					bind:value={selection.subdivision}
-					label="Subdivision"
+					bind:value={selection.sectoral.enabled}
+					label="Sectoral Allocation"
 					disabled={fetching || solutionLoading}
-					urlParam={QUERY_PARAM_KEYS.subdivision}
-				></ToggleButton>
-				{#if !selection.subdivision}
-					<Radio
-						options={cumulationOptions}
-						bind:value={selection.cumulation}
-						label="Cumulation"
+					urlParam={QUERY_PARAM_KEYS.sectoral}
+				>
+					{#snippet helpText()}
+						Allocate the annual emissions to the final demand of the sectors, including the
+						emissions upstream in their supply chain.
+					{/snippet}
+				</ToggleButton>
+				{#if !selection.sectoral.enabled}
+					<ToggleButton
+						bind:value={selection.subdivision}
+						label="Subdivision"
 						disabled={fetching || solutionLoading}
-						urlParam={QUERY_PARAM_KEYS.cumulation}
-					></Radio>
+						urlParam={QUERY_PARAM_KEYS.subdivision}
+					></ToggleButton>
+					{#if !selection.subdivision}
+						<Radio
+							options={cumulationOptions}
+							bind:value={selection.cumulation}
+							label="Cumulation"
+							disabled={fetching || solutionLoading}
+							urlParam={QUERY_PARAM_KEYS.cumulation}
+						></Radio>
+					{/if}
 				{/if}
 			</FilterSection>
 		{/if}
 		{#if !solutionLoading && !hasSomeUnsetSolutions}
 			<FilterSection title="Data Selection">
-				{#if selection.subdivision}
+				{#if selection.sectoral.enabled}
+					<Radio
+						options={SECTORAL_SCOPE_OPTIONS}
+						bind:value={selection.sectoral.scope}
+						label="Scope"
+						disabled={fetching || solutionLoading}
+						urlParam={QUERY_PARAM_KEYS.sectoralScope}
+						unsetIfInvalid
+					>
+						{#snippet helpText()}
+							Direct: emissions of the production of the sector itself. Upstream: emissions embodied
+							in the carriers consumed by the sector.
+						{/snippet}
+					</Radio>
+					<Radio
+						options={SECTORAL_GROUP_OPTIONS}
+						bind:value={selection.sectoral.group}
+						label="Subdivision"
+						disabled={fetching || solutionLoading}
+						urlParam={QUERY_PARAM_KEYS.sectoralGroup}
+						unsetIfInvalid
+					></Radio>
+					<ToggleButton
+						bind:value={selection.normalization}
+						label="Normalization"
+						disabled={fetching || solutionLoading}
+					></ToggleButton>
+					<MultiSelect
+						bind:value={selection.sectoral.sectors}
+						options={sectors}
+						label="Sectors"
+						placeholder="Select one or multiple sectors"
+						error={sectors.length && !selection.sectoral.sectors.length
+							? 'Please select at least one sector'
+							: ''}
+						disabled={fetching || solutionLoading}
+					></MultiSelect>
+					{#if sectoralTechnologies.length > 0}
+						<MultiSelect
+							bind:value={selection.sectoral.technologies}
+							options={sectoralTechnologies}
+							label="Technologies"
+							placeholder="Select one or multiple technology"
+							disabled={fetching || solutionLoading}
+						></MultiSelect>
+					{/if}
+					{#if sectoralCarriers.length > 0}
+						<MultiSelect
+							bind:value={selection.sectoral.carriers}
+							options={sectoralCarriers}
+							label="Carriers"
+							placeholder="Select one or multiple carriers"
+							disabled={fetching || solutionLoading}
+						></MultiSelect>
+					{/if}
+					<MultiSelect
+						bind:value={selection.sectoral.locations}
+						options={sectoralLocations}
+						label="Locations"
+						placeholder="Select one or multiple locations"
+						error={sectoralLocations.length && !selection.sectoral.locations.length
+							? 'Please select at least one location'
+							: ''}
+						disabled={fetching || solutionLoading}
+					></MultiSelect>
+				{:else if selection.subdivision}
 					<Radio
 						options={aggregationOptions}
 						bind:value={selection.aggregation}
@@ -369,10 +504,12 @@
 	{/snippet}
 
 	{#snippet mainContent()}
-		{#if solutionLoading || fetching}
+		{#if solutionLoading || fetching || (selection.sectoral.enabled && sectoral.loading)}
 			<Spinner></Spinner>
-		{:else if hasSomeUnsetSolutions || selection.locations.length == 0 || selection.years.length == 0}
+		{:else if hideMainContent}
 			<!-- Main content is hidden -->
+		{:else if selection.sectoral.enabled && sectoral.error}
+			<ErrorMessage message={sectoral.error}></ErrorMessage>
 		{:else if datasets.length == 0}
 			<ErrorMessage message="No data available for the selection. filters"></ErrorMessage>
 		{:else}

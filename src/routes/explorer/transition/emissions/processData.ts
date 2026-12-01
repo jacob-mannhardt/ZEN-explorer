@@ -2,13 +2,18 @@ import type { ChartDataset } from 'chart.js';
 import { draw as drawPattern } from 'patternomaly';
 
 import Entries from '$lib/entries';
-import type { ActivatedSolution } from '$lib/types';
+import type { ActivatedSolution, SectoralData } from '$lib/types';
 
 import type { ColorBoxItem } from '$components/ColorBox.svelte';
 import type { FilterCriteria } from '$lib/entries';
 import { addTransparency, nextColor } from '$lib/colors';
 import { createColorBoxItem, nextPattern } from '$lib/patterns';
 import { generateSolutionSuffix } from '$lib/compareSolutions.svelte';
+import {
+	aggregateSectoralEntries,
+	getSectoralLabel,
+	type SectoralSelection
+} from '$lib/sectoral.svelte';
 
 export const components = [
 	'carbon_emissions_technology',
@@ -33,7 +38,18 @@ export interface Selection {
 	carriers: string[];
 	locations: string[];
 	years: string[];
+	sectoral: SectoralSelection & {
+		technologies: string[];
+		carriers: string[];
+	};
 }
+
+export const EMISSION_TYPE_LABELS: Record<string, string> = {
+	process: 'Process',
+	fuel: 'Fuel',
+	storage: 'Storage',
+	transport: 'Transport'
+};
 
 export function generateBarDatasetsAndPatterns(
 	data: Data[],
@@ -130,23 +146,68 @@ export function generateBarDatasetsAndPatterns(
 	return [datasets, patterns];
 }
 
+export function generateSectoralBarDatasetsAndPatterns(
+	data: SectoralData[],
+	selection: Selection,
+	isNormalized: boolean,
+	years: number[]
+): [ChartDataset<'bar'>[], ColorBoxItem[]] {
+	const sources = new Set([...selection.sectoral.technologies, ...selection.sectoral.carriers]);
+
+	const patterns: ColorBoxItem[] = [];
+	const datasets = selection.solutions.flatMap((solution, solutionIndex) => {
+		if (!solution || !data[solutionIndex]) {
+			return [];
+		}
+
+		let entries = aggregateSectoralEntries(
+			data[solutionIndex].entries,
+			selection.sectoral,
+			selection.years,
+			years,
+			(index) => sources.has(index.source)
+		);
+
+		if (isNormalized) {
+			entries = entries.normalize();
+		}
+
+		const suffix = generateSolutionSuffix(solution);
+		const pattern = solutionIndex > 0 ? nextPattern() : undefined;
+		patterns.push(createColorBoxItem(suffix, pattern));
+
+		return entries.toArray().map((entry) => {
+			const group = selection.sectoral.group;
+			const label = getSectoralLabel(group, entry.index[group], EMISSION_TYPE_LABELS);
+			const color = nextColor(label);
+			return {
+				label,
+				data: entry.data,
+				borderColor: color,
+				backgroundColor:
+					pattern !== undefined
+						? drawPattern(pattern, addTransparency(color))
+						: addTransparency(color),
+				stack: suffix
+			} as ChartDataset<'bar'>;
+		});
+	});
+
+	return [datasets, patterns];
+}
+
+/**
+ * Generates the line datasets of the emission limit or budget.
+ * @param showsTotal Whether the bars show the total emissions, i.e., all filter options are selected.
+ * The line is hidden otherwise, because it can only be compared to the total emissions.
+ */
 export function generateLineDatasets(
 	data: Data[],
 	selection: Selection,
 	isNormalized: boolean,
-	technologies: string[],
-	carriers: string[],
-	locations: string[]
+	showsTotal: boolean
 ): ChartDataset<'line'>[] {
-	if (
-		selection.solutions.length === 0 ||
-		isNormalized ||
-		// Hide line if not all locations or technologies/carriers are selected, because the line represents the total over all locations or technologies/carriers.
-		(selection.aggregation === 'location' && selection.locations.length !== locations.length) ||
-		(selection.aggregation === 'technology_carrier' &&
-			(selection.carriers.length !== carriers.length ||
-				selection.technologies.length !== technologies.length))
-	) {
+	if (selection.solutions.length === 0 || isNormalized || !showsTotal) {
 		return [];
 	}
 
@@ -155,8 +216,11 @@ export function generateLineDatasets(
 			return [];
 		}
 
+		const isAnnual =
+			selection.sectoral.enabled || selection.subdivision || selection.cumulation == 'Annual';
+
 		let entry: number[];
-		if (selection.subdivision || selection.cumulation == 'Annual') {
+		if (isAnnual) {
 			if (data[solutionIndex].carbon_emissions_annual_limit.length === 0) {
 				return [];
 			}
@@ -171,9 +235,8 @@ export function generateLineDatasets(
 
 		const suffix = generateSolutionSuffix(solution);
 		const label =
-			(selection.subdivision || selection.cumulation == 'Annual'
-				? 'Annual Emissions Limit'
-				: 'Carbon Emissions Budget') + (selection.solutions.length > 1 ? ` (${suffix})` : '');
+			(isAnnual ? 'Annual Emissions Limit' : 'Carbon Emissions Budget') +
+			(selection.solutions.length > 1 ? ` (${suffix})` : '');
 		const color = nextColor(label);
 
 		return [

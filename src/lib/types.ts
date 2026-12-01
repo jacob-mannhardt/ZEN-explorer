@@ -109,6 +109,13 @@ export interface ComponentTimeSeries<T extends string = string> {
 	components: Record<T, Entries>;
 }
 
+export type SectoralKind = 'costs' | 'emissions';
+
+export interface SectoralData {
+	unit: ParseResult<Row>;
+	entries: Entries;
+}
+
 export type NodalComponent =
 	| 'shed_demand'
 	| 'demand'

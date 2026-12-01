@@ -9,7 +9,9 @@ import type {
 	NodalComponent,
 	NodalData,
 	TimeSeriesResponseEntry,
-	ComponentTimeSeries
+	ComponentTimeSeries,
+	SectoralKind,
+	SectoralData
 } from '$lib/types';
 
 /**
@@ -116,6 +118,41 @@ export async function fetchTotal<T extends string>(
 	component_data.unit = parseUnitData(component_data.unit || '');
 
 	return component_data;
+}
+
+/**
+ * Helper function to fetch the costs or emissions allocated to the final demand of each sector from the Temple.
+ * The entries are indexed by sector, location, source, type, and scope ("direct" or "upstream").
+ * @param solution_name Name of the solution
+ * @param kind Whether to fetch the sectoral costs or the sectoral emissions
+ * @param scenario_name Name of the scenario
+ * @returns Promise of the sectoral data and its unit as returned by the temple.
+ * @throws Error with the message of the temple if the sectoral data is not available.
+ */
+export async function fetchSectoral(
+	solution_name: string,
+	kind: SectoralKind,
+	scenario_name: string
+): Promise<SectoralData> {
+	const urlObj = new URL(env.PUBLIC_TEMPLE_URL + 'solutions/sectoral');
+	urlObj.searchParams.set('solution_name', solution_name);
+	urlObj.searchParams.set('kind', kind);
+	urlObj.searchParams.set('scenario', scenario_name);
+	const url = urlObj.toString();
+
+	const response = await fetch(url, { cache: 'no-store' });
+
+	if (!response.ok) {
+		const { detail } = await response.json().catch(() => ({}));
+		throw new Error(typeof detail === 'string' ? detail : 'Error when fetching ' + url);
+	}
+
+	const { unit, data } = await response.json();
+
+	return {
+		unit: parseUnitData(unit || ''),
+		entries: data ? Entries.fromRows(parseCSV(data).data) : Entries.empty
+	};
 }
 
 /**

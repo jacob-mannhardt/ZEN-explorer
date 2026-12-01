@@ -3,17 +3,24 @@ import type { ColorBoxItem } from '$components/ColorBox.svelte';
 import { addTransparency, nextColor, resetColorState } from '$lib/colors';
 import Entries from '$lib/entries';
 import { createColorBoxItem, nextPattern, resetPatternState } from '$lib/patterns';
-import type { ActivatedSolution } from '$lib/types';
+import type { ActivatedSolution, SectoralData } from '$lib/types';
 import type { ChartDataset } from 'chart.js';
 import { getVariableName } from '$lib/variables';
 import { typedEntries } from '$lib/utils';
 import { generateSolutionSuffix } from '$lib/compareSolutions.svelte';
+import {
+	aggregateSectoralEntries,
+	getSectoralLabel,
+	type SectoralSelection
+} from '$lib/sectoral.svelte';
 
 export interface Variable {
 	title: string;
 	showSubdivision: boolean;
 	label?: string;
 	helpText: string;
+	/** Cost type of the variable in the sectoral costs. Variables without cost type are not allocated to sectors. */
+	sectoralType?: string;
 }
 
 export type VariableId = 'capex' | 'opex' | 'carrier' | 'shed_demand' | 'carbon_emission';
@@ -30,6 +37,7 @@ export interface Selection {
 	aggregation: string;
 	locations: string[];
 	years: string[];
+	sectoral: SectoralSelection;
 }
 
 export type CostComponents = 'capex' | 'opex' | 'carbon' | 'carrier' | 'shedDemand';
@@ -50,25 +58,29 @@ export const VARIABLES: Record<VariableId, Variable> = {
 		title: 'Capex',
 		showSubdivision: true,
 		label: LABELS.capex,
-		helpText: 'Annualized investment cost to expand technology capacity.'
+		helpText: 'Annualized investment cost to expand technology capacity.',
+		sectoralType: 'capex'
 	},
 	opex: {
 		title: 'Opex',
 		showSubdivision: true,
 		label: LABELS.opex,
-		helpText: 'Annual (fixed and variable) operational cost of technologies.'
+		helpText: 'Annual (fixed and variable) operational cost of technologies.',
+		sectoralType: 'opex'
 	},
 	carrier: {
 		title: 'Carrier',
 		showSubdivision: true,
 		label: LABELS.carrier,
-		helpText: 'Annual cost of importing and exporting carriers.'
+		helpText: 'Annual cost of importing and exporting carriers.',
+		sectoralType: 'fuel'
 	},
 	shed_demand: {
 		title: 'Shed Demand',
 		showSubdivision: true,
 		label: LABELS.shedDemand,
-		helpText: 'Annual cost of shed demand of carriers.'
+		helpText: 'Annual cost of shed demand of carriers.',
+		sectoralType: 'shed_demand'
 	},
 	carbon_emission: {
 		title: 'Carbon Emissions',
@@ -80,6 +92,13 @@ export const VARIABLES: Record<VariableId, Variable> = {
 const variableLabels = Object.values(VARIABLES)
 	.filter((variable) => variable.label)
 	.map((variable) => variable.label!);
+
+// Use the same labels for the cost types of the sectoral costs as for the variables
+const sectoralTypeLabels: Record<string, string> = Object.fromEntries(
+	Object.values(VARIABLES)
+		.filter((variable) => variable.sectoralType)
+		.map((variable) => [variable.sectoralType!, variable.label || variable.title])
+);
 
 export function getCostComponentsMap(version: string): Record<CostComponents, string> {
 	return {
@@ -204,4 +223,66 @@ export function generateDatasetsAndPatterns(
 	});
 
 	return [datasets, patterns];
+}
+
+export function generateSectoralDatasetsAndPatterns(
+	data: SectoralData[],
+	selection: Selection,
+	years: number[]
+): [ChartDataset<'bar' | 'line'>[], ColorBoxItem[]] {
+	// Selected sources (technologies or carriers) per cost type
+	const technologies = new Set([
+		...selection.conversionTechnologies,
+		...selection.storageTechnologies,
+		...selection.transportTechnologies
+	]);
+	const sourcesByType: Record<string, Set<string>> = {
+		capex: technologies,
+		opex: technologies,
+		fuel: new Set(selection.costCarriers),
+		shed_demand: new Set(selection.demandCarriers)
+	};
+	const shownTypes = new Set(
+		typedEntries(VARIABLES)
+			.filter(([id, variable]) => variable.sectoralType && selection.showVariable[id])
+			.map(([, variable]) => variable.sectoralType)
+	);
+
+	resetColorState();
+	resetPatternState();
+	const patterns: ColorBoxItem[] = [];
+	const datasets = selection.solutions.flatMap((solution, solutionIndex) => {
+		if (solution === null || !data[solutionIndex]) {
+			return [];
+		}
+
+		const entries = aggregateSectoralEntries(
+			data[solutionIndex].entries,
+			selection.sectoral,
+			selection.years,
+			years,
+			(index) => shownTypes.has(index.type) && !!sourcesByType[index.type]?.has(index.source)
+		);
+
+		const pattern = solutionIndex > 0 ? nextPattern() : undefined;
+		const suffix = generateSolutionSuffix(solution);
+		patterns.push(createColorBoxItem(suffix, pattern));
+
+		return entries.toArray().map((entry) => {
+			const group = selection.sectoral.group;
+			const label = getSectoralLabel(group, entry.index[group], sectoralTypeLabels);
+			const color = nextColor(label);
+			return {
+				label,
+				data: entry.data,
+				backgroundColor:
+					pattern !== undefined
+						? drawPattern(pattern, addTransparency(color))
+						: addTransparency(color),
+				stack: suffix
+			} as ChartDataset<'bar'>;
+		});
+	});
+
+	return [datasets as ChartDataset<'bar' | 'line'>[], patterns];
 }

@@ -27,7 +27,10 @@ export const QUERY_PARAM_KEYS = {
 	activeYear: 'active_year',
 	activeSolution: 'active_solution',
 	subdivision: 'subdivision',
-	cumulation: 'cumulation'
+	cumulation: 'cumulation',
+	sectoral: 'sectoral',
+	sectoralScope: 'scope',
+	sectoralGroup: 'group'
 };
 
 let urlParams: URLParams = $state({});
